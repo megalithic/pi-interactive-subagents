@@ -4,6 +4,7 @@ import { Type, type Static } from "@sinclair/typebox";
 import { Box, Text, truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createSubagentWorktree, type SubagentWorktree } from "./worktree.ts";
 import {
   readdirSync,
   readFileSync,
@@ -106,6 +107,9 @@ const SubagentParams = Type.Object({
     }),
   ),
   model: Type.Optional(Type.String({ description: "Model override (overrides agent default)" })),
+  worktree: Type.Optional(
+    Type.Boolean({ description: "Run in a separate git worktree and branch from HEAD, leaving both for review." }),
+  ),
   cwd: Type.Optional(
     Type.String({
       description:
@@ -133,6 +137,7 @@ interface AgentDefaults {
   systemPromptMode?: "append" | "replace";
   sessionMode?: SubagentSessionMode;
   cwd?: string;
+  worktree?: boolean;
   cli?: string;
   body?: string;
   disableModelInvocation?: boolean;
@@ -297,6 +302,7 @@ function parseAgentDefinition(content: string, fallbackName: string): AgentDefin
     interactive: parseOptionalBoolean(getFrontmatterValue(frontmatter, "interactive")),
     sessionMode: parseSessionMode(getFrontmatterValue(frontmatter, "session-mode")),
     cwd: getFrontmatterValue(frontmatter, "cwd"),
+    worktree: parseOptionalBoolean(getFrontmatterValue(frontmatter, "worktree")),
     cli: getFrontmatterValue(frontmatter, "cli"),
     body: body || undefined,
     disableModelInvocation:
@@ -333,19 +339,24 @@ function discoverAgentDefinitions(): ListedAgentDefinition[] {
 function resolveSubagentPaths(
   params: Static<typeof SubagentParams>,
   agentDefs: AgentDefaults | null,
-): { effectiveCwd: string | null; localAgentDir: string | null; effectiveAgentDir: string } {
+  launch: { cwd: string; id: string },
+): { effectiveCwd: string | null; localAgentDir: string | null; effectiveAgentDir: string; worktree: SubagentWorktree | null } {
   const rawCwd = params.cwd ?? agentDefs?.cwd ?? null;
   const cwdIsFromAgent = !params.cwd && agentDefs?.cwd != null;
   const cwdBase = cwdIsFromAgent ? getAgentConfigDir() : process.cwd();
-  const effectiveCwd = rawCwd
+  let effectiveCwd = rawCwd
     ? rawCwd.startsWith("/")
       ? rawCwd
       : join(cwdBase, rawCwd)
     : null;
+  const worktree = (params.worktree ?? agentDefs?.worktree ?? false)
+    ? createSubagentWorktree(effectiveCwd ?? launch.cwd, params.name || params.agent || "subagent", launch.id)
+    : null;
+  if (worktree) effectiveCwd = worktree.cwd;
   const localAgentDir = effectiveCwd ? join(effectiveCwd, ".pi", "agent") : null;
   const effectiveAgentDir =
     localAgentDir && existsSync(localAgentDir) ? localAgentDir : getAgentConfigDir();
-  return { effectiveCwd, localAgentDir, effectiveAgentDir };
+  return { effectiveCwd, localAgentDir, effectiveAgentDir, worktree };
 }
 
 function getDefaultSessionDirFor(cwd: string, agentDir: string): string {
@@ -549,13 +560,16 @@ function formatWidgetRightLabel(snapshot: StatusSnapshot): string {
 function resolveResultPresentation(
   result: Pick<
     SubagentResult,
-    "exitCode" | "elapsed" | "summary" | "sessionFile" | "sessionId" | "errorMessage"
+    "exitCode" | "elapsed" | "summary" | "sessionFile" | "sessionId" | "errorMessage" | "worktree"
   >,
   name: string,
 ): string {
   // Name is the persistent handle: the same name steers a running subagent or
   // resumes a finished one, so follow-ups always reference it.
-  const sessionRef = `\n\nFollow up with subagent_message({ name: "${name}", message: "…" })`;
+  const worktreeRef = result.worktree
+    ? `\n\nWorktree: ${result.worktree.path}\nBranch: ${result.worktree.branch} (retained for review; not merged or deleted).`
+    : "";
+  const sessionRef = `${worktreeRef}\n\nFollow up with subagent_message({ name: "${name}", message: "…" })`;
 
   if (result.errorMessage) {
     // Auto-retry exhausted or other agent-loop error. The subagent did not
@@ -580,6 +594,7 @@ function resolveResultPresentation(
  * Result from running a single subagent.
  */
 interface SubagentResult {
+  worktree?: SubagentWorktree | null;
   name: string;
   task: string;
   summary: string;
@@ -600,6 +615,7 @@ interface SubagentResult {
  * State for a launched (but not yet completed) subagent.
  */
 interface RunningSubagent {
+  worktree?: SubagentWorktree | null;
   id: string;
   name: string;
   task: string;
@@ -1124,6 +1140,7 @@ export const __test__ = {
   getShellReadyDelayMs,
   renderSubagentWidgetLines,
   loadAgentDefaults,
+  resolveSubagentPaths,
   discoverAgentDefinitions,
   resolveEffectiveSessionMode,
   resolveLaunchBehavior,
@@ -1185,7 +1202,7 @@ async function launchSubagent(
   const sessionId = ctx.sessionManager.getSessionId();
   const artifactDir = getArtifactDir(ctx.sessionManager.getSessionDir(), sessionId);
 
-  const { effectiveCwd, localAgentDir, effectiveAgentDir } = resolveSubagentPaths(params, agentDefs);
+  const { effectiveCwd, localAgentDir, effectiveAgentDir, worktree } = resolveSubagentPaths(params, agentDefs, { cwd: ctx.cwd, id });
   const targetCwdForSession = effectiveCwd ?? ctx.cwd;
   const sessionDir = getDefaultSessionDirFor(targetCwdForSession, effectiveAgentDir);
 
@@ -1240,9 +1257,12 @@ async function launchSubagent(
   const systemPromptMode = agentDefs?.systemPromptMode;
   const identityInSystemPrompt = systemPromptMode && identity;
   const roleBlock = identity && !identityInSystemPrompt ? `\n\n${identity}` : "";
-  const fullTask = inheritsConversationContext
+  const worktreePreamble = worktree
+    ? `Isolated worktree from HEAD: parent uncommitted changes are NOT copied; commit your work on branch ${worktree.branch}.\n\n`
+    : "";
+  const fullTask = worktreePreamble + (inheritsConversationContext
     ? params.task
-    : `${roleBlock}\n\n${modeHint}\n\n${params.task}\n\n${summaryInstruction}`;
+    : `${roleBlock}\n\n${modeHint}\n\n${params.task}\n\n${summaryInstruction}`);
   // ── Claude Code CLI path ──
   if (agentDefs?.cli === "claude") {
     const sentinelFile = `/tmp/pi-claude-${id}-done`;
@@ -1268,7 +1288,7 @@ async function launchSubagent(
 
     // Always pass the task as the prompt — even for resumed sessions,
     // the caller's task is the follow-up instruction.
-    cmdParts.push(shellEscape(params.task));
+    cmdParts.push(shellEscape(worktreePreamble + params.task));
 
     const cdPrefix = effectiveCwd ? `cd ${shellEscape(effectiveCwd)} && ` : "";
     const command = `${cdPrefix}${cmdParts.join(" ")}; echo '__SUBAGENT_DONE_'$?'__'`;
@@ -1291,6 +1311,7 @@ async function launchSubagent(
     });
 
     const running: RunningSubagent = {
+      worktree,
       id,
       name: params.name,
       task: params.task,
@@ -1338,7 +1359,8 @@ async function launchSubagent(
   // Snapshot the fully-resolved sandbox beside the session file so a later
   // `subagent_message({ name })` resume can replay the exact same
   // restriction instead of relaunching pi with all global extensions + tools.
-  const loadout: SubagentLoadout = {
+  const loadout: SubagentLoadout & { worktree?: SubagentWorktree | null } = {
+    worktree,
     agent: params.agent ?? null,
     toolAllowlist,
     model: effectiveModel ?? null,
@@ -1433,6 +1455,7 @@ async function launchSubagent(
   });
 
   const running: RunningSubagent = {
+    worktree,
     id,
     name: params.name,
     task: params.task,
@@ -1573,7 +1596,7 @@ async function watchSubagent(
       closeSurface(surface);
       runningSubagents.delete(running.id);
 
-      return { name, task, summary, exitCode: result.exitCode, elapsed, ...(sessionId ? { claudeSessionId: sessionId } : {}) };
+      return { worktree: running.worktree, name, task, summary, exitCode: result.exitCode, elapsed, ...(sessionId ? { claudeSessionId: sessionId } : {}) };
     }
 
     // Pi subagent result extraction
@@ -1605,6 +1628,7 @@ async function watchSubagent(
       name,
       task,
       summary,
+      worktree: running.worktree,
       sessionFile,
       ...(subagentSessionId ? { sessionId: subagentSessionId } : {}),
       exitCode: result.exitCode,
@@ -1622,6 +1646,7 @@ async function watchSubagent(
       return {
         name,
         task,
+        worktree: running.worktree,
         summary: "Subagent cancelled.",
         exitCode: 1,
         elapsed: Math.floor((Date.now() - startTime) / 1000),
@@ -1632,6 +1657,7 @@ async function watchSubagent(
     return {
       name,
       task,
+      worktree: running.worktree,
       summary: `Subagent error: ${err?.message ?? String(err)}`,
       exitCode: 1,
       elapsed: Math.floor((Date.now() - startTime) / 1000),
@@ -2132,7 +2158,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // Reconstruct the sandbox from the snapshot written at spawn time.
         // Without it we cannot safely resume: relaunching bare would load every
         // global extension + the full toolset. Refuse rather than escalate.
-        const loadout = readSubagentLoadout(sessionPath);
+        const loadout = readSubagentLoadout(sessionPath) as (SubagentLoadout & { worktree?: SubagentWorktree | null }) | null;
         if (!loadout) {
           const err =
             `Cannot safely resume "${requestedName}": no sandbox snapshot found for this session ` +
@@ -2236,6 +2262,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
         // Register as a running subagent for widget tracking
         const running: RunningSubagent = {
+          worktree: loadout.worktree,
           id,
           name,
           task: message,

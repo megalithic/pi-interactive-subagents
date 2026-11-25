@@ -50,6 +50,15 @@ subagent({ agent: "worker", name: "dark-mode", task: "Implement the dark mode to
 | `name` | string | agent name | Display name for the pane and widget. Must be unique — duplicates are auto-suffixed (`scout`, `scout-2`, …) |
 | `model` | string | agent's model | Override the model for this spawn |
 | `cwd` | string | agent's `cwd` | Working directory (see [Role folders](#role-folders)) |
+| `worktree` | boolean | agent's `worktree`, else `false` | Isolate in a git worktree and branch from HEAD |
+
+### Worktree isolation
+
+Use `subagent({ agent: "worker", worktree: true, task: "Implement the change" })`, or set `worktree: true` in agent frontmatter. An explicit parameter (including `false`) wins over the agent default. The selected cwd must be inside a git working tree; subfolder cwd values map to the same subfolder in the new worktree.
+
+Each child gets branch `subagent/<sanitised-name>-<id>` from the current **HEAD**: parent uncommitted changes are **not copied**. The task preamble tells the child to commit on that branch. Worktrees live in `<git-common-dir>/../.worktrees/subagent-<name>-<id>` only when `.worktrees/` is gitignored; otherwise they go under `$TMPDIR/pi-subagent-worktrees/<repo-basename>/` (the OS temporary directory). This keeps untracked worktrees out of the parent repository. Temporary directories may be cleaned by the OS; commit work before long-term storage.
+
+Completion reports the worktree path and branch for review. Nothing merges or deletes either. Pi session resume replays the saved worktree cwd, reusing the same worktree rather than creating another one.
 
 ### Messaging
 
@@ -116,6 +125,7 @@ You are a specialized agent that does X...
 | `auto-exit` | boolean | Auto-shutdown when the agent finishes (see below) |
 | `interactive` | boolean | Whether stall/recovery transitions wake the parent (see below) |
 | `cwd` | string | Default working directory |
+| `worktree` | boolean | Default git worktree isolation (off unless true) |
 | `disable-model-invocation` | boolean | Hide from `subagents_list`; still spawnable by explicit name |
 | `cli` | string | `claude` runs the agent via the Claude Code CLI instead of pi |
 

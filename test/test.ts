@@ -1,4 +1,6 @@
 import { describe, it, before, after, beforeEach } from "node:test";
+import { execFileSync } from "node:child_process";
+import { createSubagentWorktree } from "../pi-extension/subagents/worktree.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, readFileSync, mkdirSync, rmSync, existsSync } from "node:fs";
 import { join } from "node:path";
@@ -57,6 +59,50 @@ import {
 } from "../pi-extension/subagents/subagent-done.ts";
 import subagentDoneExtension from "../pi-extension/subagents/subagent-done.ts";
 import { __pollForExitTest__ } from "../pi-extension/subagents/tmux.ts";
+
+describe("worktree isolation", () => {
+  it("branches from HEAD, maps subfolders, excludes dirty changes and preserves resume cwd", () => {
+    withTempDir((dir) => {
+      const git = (...args: string[]) => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8" }).trim();
+      git("init", "-q");
+      mkdirSync(join(dir, "src"));
+      writeFileSync(join(dir, "src", "file.txt"), "committed");
+      writeFileSync(join(dir, ".gitignore"), ".worktrees/\n");
+      git("add", ".");
+      git("-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-qm", "initial");
+      const head = git("rev-parse", "HEAD");
+      writeFileSync(join(dir, "src", "file.txt"), "dirty");
+      writeFileSync(join(dir, "parent-only.txt"), "untracked");
+
+      const paths = subagentsModule.__test__.resolveSubagentPaths(
+        { agent: "worker", task: "test", name: "Worker / ONE!", cwd: join(dir, "src"), worktree: true },
+        null,
+        { cwd: dir, id: "abc123" },
+      );
+      const tree = paths.worktree!;
+      assert.equal(tree.branch, "subagent/worker-one-abc123");
+      assert.equal(tree.path, join(dir, ".worktrees", "subagent-worker-one-abc123"));
+      assert.equal(paths.effectiveCwd, join(tree.path, "src"));
+      assert.equal(git("rev-parse", tree.branch), head);
+      assert.equal(execFileSync("git", ["-C", tree.cwd, "branch", "--show-current"], { encoding: "utf8" }).trim(), tree.branch);
+      assert.equal(readFileSync(join(tree.cwd, "file.txt"), "utf8"), "committed");
+      assert.equal(existsSync(join(tree.path, "parent-only.txt")), false);
+      assert.equal(readFileSync(join(dir, "src", "file.txt"), "utf8"), "dirty");
+      const session = join(dir, "child.jsonl");
+      writeSubagentLoadout(session, { cwd: paths.effectiveCwd } as SubagentLoadout);
+      assert.equal(readSubagentLoadout(session)?.cwd, tree.cwd);
+      assert.match(subagentsModule.__test__.resolveResultPresentation({
+        exitCode: 0, elapsed: 1, summary: "done", worktree: tree,
+      }, "worker"), new RegExp(`Branch: ${tree.branch}`));
+    });
+  });
+
+  it("rejects non-repository working directories clearly", () => {
+    withTempDir((dir) => {
+      assert.throws(() => createSubagentWorktree(dir, "worker", "abc123"), /cwd is not a git working tree/);
+    });
+  });
+});
 
 // --- Helpers ---
 
@@ -1850,7 +1896,7 @@ describe("tool registration", () => {
     assert.match(result.content[0].text, /not a known agent/i);
   });
 
-  it("exposes a debloated schema: agent+task required, name/model/cwd optional, no override knobs", () => {
+  it("exposes a debloated schema: agent+task required, name/model/cwd/worktree optional, no override knobs", () => {
     const { api, registeredTools } = createMockExtensionApi();
     (subagentsModule as any).default(api);
 
@@ -1860,8 +1906,8 @@ describe("tool registration", () => {
     const props = subagentTool.parameters.properties;
     assert.deepEqual(
       Object.keys(props).sort(),
-      ["agent", "cwd", "model", "name", "task"],
-      "only agent/task/name/model/cwd should remain",
+      ["agent", "cwd", "model", "name", "task", "worktree"],
+      "only agent/task/name/model/cwd/worktree should remain",
     );
     assert.deepEqual(
       [...(subagentTool.parameters.required ?? [])].sort(),
