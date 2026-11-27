@@ -1,8 +1,10 @@
 /**
  * Integration tests for the Rex surface layer, through tmux.ts's routing.
  *
- * Each run creates a throwaway Rex session, points REX_SESSION/REX_BLOCK at
- * it (so it never touches the caller's own session), and kills it after.
+ * Each run creates a throwaway Rex session, points REX_BLOCK at it (so it
+ * never touches the caller's own session), and kills it after. REX_SESSION
+ * stays unset, as in Rex terminals since build 2582: the session comes from
+ * the block.
  * No LLM calls. Skipped when the rex CLI is missing.
  *
  *   node --test test/integration/rex-surface.test.ts
@@ -31,6 +33,7 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 describe("rex-surface", { skip: !available, timeout: 60_000 }, () => {
   let session: string;
   let mux: typeof import("../../pi-extension/subagents/tmux.ts");
+  let rexLayer: typeof import("../../pi-extension/subagents/rex.ts");
 
   function windows(): { window_id: string; label: string }[] {
     return JSON.parse(rex(["window", "ls", "-s", session, "--json"])).windows;
@@ -43,18 +46,30 @@ describe("rex-surface", { skip: !available, timeout: 60_000 }, () => {
   before(async () => {
     const created = JSON.parse(rex(["new", `pi-subagents-test-${process.pid}`, "--json"]));
     session = created.session_id;
-    process.env.REX_SESSION = session;
+    delete process.env.REX_SESSION;
     process.env.REX_BLOCK = created.initial_windows[0].block_ids[0];
     delete process.env.TMUX;
     mux = await import("../../pi-extension/subagents/tmux.ts");
+    rexLayer = await import("../../pi-extension/subagents/rex.ts");
   });
 
   after(() => {
     if (session) rex(["kill", session]);
   });
 
-  it("is available inside Rex without tmux", () => {
+  it("is available inside Rex without tmux or REX_SESSION, finding the session from REX_BLOCK", () => {
     assert.equal(mux.isMuxAvailable(), true);
+    assert.equal(rexLayer.rexSession(), session);
+  });
+
+  it("prefers REX_SESSION when Rex sets it", () => {
+    process.env.REX_SESSION = "session:from-env";
+    try {
+      assert.equal(rexLayer.rexSession(), "session:from-env");
+    } finally {
+      delete process.env.REX_SESSION;
+    }
+    assert.equal(rexLayer.rexSession(), session);
   });
 
   it("runs a subagent command in its own tab in pi's directory, reports its exit and closes the tab", async () => {

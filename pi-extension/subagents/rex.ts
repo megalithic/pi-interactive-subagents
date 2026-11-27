@@ -3,7 +3,7 @@
  *
  * Each subagent gets its own Rex tab (a window in the parent's session),
  * opened without taking focus. Surfaces are Rex block ids (`block:…`).
- * Every command is scoped to the parent's session (`$REX_SESSION`): Rex only
+ * Every command is scoped to the parent's session (see rexSession): Rex only
  * resolves a block id inside its session.
  */
 import { execFileSync, spawn } from "node:child_process";
@@ -26,13 +26,39 @@ function rexBin(): string | null {
   return rexBinary;
 }
 
+let sessionOfBlock: { block: string; session: string | null } | undefined;
+
+/**
+ * The parent's Rex session: `$REX_SESSION` when set, else the session that
+ * owns `$REX_BLOCK`. Rex terminals stopped exporting REX_SESSION in build
+ * 2582; `rex block inspect` resolves a full block id without `-s`.
+ */
+export function rexSession(): string | null {
+  if (process.env.REX_SESSION) return process.env.REX_SESSION;
+  const block = process.env.REX_BLOCK;
+  if (!block || !rexBin()) return null;
+  if (sessionOfBlock?.block === block) return sessionOfBlock.session;
+  let session: string | null = null;
+  try {
+    const output = execFileSync(rexBin()!, ["block", "inspect", block, "--json"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 5000,
+    });
+    const id = JSON.parse(output)?.session_id;
+    if (typeof id === "string" && id.startsWith("session:")) session = id;
+  } catch {}
+  sessionOfBlock = { block, session };
+  return session;
+}
+
 /** True when pi runs in a Rex terminal and the rex CLI works. */
 export function isRexAvailable(): boolean {
-  return !!process.env.REX_SESSION && !!process.env.REX_BLOCK && !!rexBin();
+  return !!process.env.REX_BLOCK && !!rexBin() && !!rexSession();
 }
 
 function rex(args: string[]): string {
-  return execFileSync(rexBin() ?? "rex", ["-s", process.env.REX_SESSION!, ...args], {
+  return execFileSync(rexBin() ?? "rex", ["-s", rexSession()!, ...args], {
     encoding: "utf8",
   });
 }
@@ -93,7 +119,7 @@ const CAPTURE_TAIL_BYTES = 512 * 1024;
 export function readScreen(surface: string, lines = 50): string {
   const output = execFileSync(
     rexBin() ?? "rex",
-    ["-s", process.env.REX_SESSION!, "capture", "-b", surface, "--trim"],
+    ["-s", rexSession()!, "capture", "-b", surface, "--trim"],
     { encoding: "utf8", maxBuffer: CAPTURE_MAX_BUFFER },
   );
   return lastLines(output, lines);
@@ -108,7 +134,7 @@ export function readScreenAsync(surface: string, lines = 50): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = spawn(
       rexBin() ?? "rex",
-      ["-s", process.env.REX_SESSION!, "capture", "-b", surface, "--trim"],
+      ["-s", rexSession()!, "capture", "-b", surface, "--trim"],
       { stdio: ["ignore", "pipe", "pipe"] },
     );
     let tail = Buffer.alloc(0);

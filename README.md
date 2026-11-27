@@ -2,7 +2,7 @@
 
 Async subagents for [pi](https://github.com/badlogic/pi-mono), running in Rex tabs or tmux panes. Spawn a sub-agent, keep working in the main session, and get the result steered back when it finishes. Fully non-blocking.
 
-**Rex + tmux fork** of [amosblomqvist/pi-interactive-subagents](https://github.com/amosblomqvist/pi-interactive-subagents). Inside Rex (`$REX_SESSION` and `$REX_BLOCK` set), each sub-agent opens in its own Rex tab, named after it, without taking focus, and the tab closes when the sub-agent finishes. Anywhere else, it falls back to tmux panes as described below. The Rex layer is `pi-extension/subagents/rex.ts`; `tmux.ts` routes to it. See [Acknowledgements](#acknowledgements) for the upstream project, which also supports cmux, zellij, and WezTerm.
+**Rex + tmux fork** of [amosblomqvist/pi-interactive-subagents](https://github.com/amosblomqvist/pi-interactive-subagents). Inside Rex (`$REX_BLOCK` set; the session is `$REX_SESSION`, or else the block's, from `rex block inspect`), each sub-agent opens in its own Rex tab, named after it, without taking focus, and the tab closes when the sub-agent finishes. Anywhere else, it falls back to tmux panes as described below. The Rex layer is `pi-extension/subagents/rex.ts`; `tmux.ts` routes to it. See [Acknowledgements](#acknowledgements) for the upstream project, which also supports cmux, zellij, and WezTerm.
 
 ## How it works
 
